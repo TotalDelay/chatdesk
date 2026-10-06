@@ -1,0 +1,194 @@
+#!/bin/bash
+# ChatDesk chat backend. The agent writes the one file that is open in the
+# editor and nothing else.
+#
+#   chatdesk-chat send <model> <file> <session|new> <message>
+#                                  stream opencode JSON events on stdout.
+#                                  <file> is handed to the agent whole, with
+#                                  <message> as the request against it.
+#   chatdesk-chat sessions         list recent sessions as JSON
+#   chatdesk-chat history <id>     print {ok, messages:[{role, text}]} for a session
+#
+# Isolation. opencode runs under a private XDG_CONFIG_HOME written here, out
+# of an empty workspace folder. That config carries the plugins and the -raw
+# models copied from the global one and nothing else: no `instructions`, so
+# ~/.config/opencode/context/*.md never loads, and the workspace holds no
+# AGENTS.md or .opencode for opencode to discover. Skills are off by env,
+# bash and webfetch are denied, and file tools may only leave the workspace
+# for the target file. On a -raw model the bundled Claude Code prompt is
+# stripped as well, so what reaches the API is the billing header, the writer
+# agent below, opencode's environment block, and the message.
+#
+# Sessions belong to a tab on the QML side and come back in as an argument;
+# nothing about the conversation is stored here.
+#
+# stdin must be closed: opencode blocks trying to read an open pipe.
+
+set -u
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/chatdesk"
+log_file="$state_dir/stderr.log"
+config_home="$state_dir/agent-config"
+agent_dir="$config_home/opencode/agent"
+workspace="$state_dir/workspace"
+global_dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+mkdir -p "$state_dir" "$workspace" "$agent_dir"
+
+# Regenerated on every call so a model added to the global config, or a moved
+# plugin, is picked up without anyone remembering this file exists.
+write_config() {
+  local target="${1:-}"
+  jq -n \
+    --slurpfile global "$global_dir/opencode.json" \
+    --arg plugins "$global_dir/plugins" \
+    --arg file "$target" '
+    {
+      "$schema": "https://opencode.ai/config.json",
+      plugin: [
+        ($plugins + "/raw-models.ts"),
+        "@xtruder/opencode-claude-max-plugin",
+        ($plugins + "/fable-5-1.ts")
+      ],
+      provider: {
+        "anthropic-sdk": {
+          models: ($global[0].provider["anthropic-sdk"].models
+            | with_entries(select(.key | endswith("-raw"))))
+        }
+      },
+      permission: {
+        bash: "deny",
+        webfetch: "deny",
+        skill: "deny",
+        # A "*": "deny" here would beat the specific allow and lock the agent
+        # out of its own file, so the target is the only path named at all.
+        # Anything else falls back to the default rule and is refused.
+        external_directory:
+          (if $file == "" then {} else { ($file): "allow" } end)
+      },
+      share: "disabled",
+      autoupdate: false
+    }' > "$config_home/opencode/opencode.json"
+}
+
+# The whole system prompt, beyond opencode's own environment block.
+write_agent() {
+  cat > "$agent_dir/writer.md" <<'AGENT'
+---
+description: Writes the single file open in ChatDesk.
+mode: primary
+tools:
+  bash: false
+  glob: false
+  grep: false
+  list: false
+  webfetch: false
+  task: false
+  todowrite: false
+  todoread: false
+  skill: false
+---
+You are writing one file.
+
+Every message hands you that file's path and its current contents, then what
+the user wants done to it. The file is open in front of the user in an editor.
+Make the change and write it back to disk.
+
+- That one file is the only thing you can read or change. There is no wider
+  project around it and nothing else worth looking at.
+- Do the work now. Never reply with a plan, a proposal, or the new text for
+  the user to paste in: the change counts only once it is in the file.
+- Change only what the request touches. Everything else stays byte for byte.
+- Keep the file's own language, voice, formatting and conventions.
+- If the request is ambiguous, take the most reasonable reading and go ahead.
+- If the request is a question about the file rather than a change, answer it
+  and leave the file alone.
+- Then say in one short sentence what you did. No summary of the file, no
+  diff, no bullet list, no code block repeating what you wrote.
+AGENT
+}
+
+run_opencode() {
+  cd "$workspace" || exit 1
+  export XDG_CONFIG_HOME="$config_home"
+  export OPENCODE_DISABLE_EXTERNAL_SKILLS=1
+  export OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1
+  exec opencode "$@" < /dev/null 2>> "$log_file"
+}
+
+case "${1:-}" in
+  sessions)
+    write_config ""
+    cd "$workspace" || exit 1
+    XDG_CONFIG_HOME="$config_home" \
+      opencode session list -n 40 --format json < /dev/null 2>> "$log_file"
+    exit $?
+    ;;
+  history)
+    write_config ""
+    cd "$workspace" || exit 1
+    XDG_CONFIG_HOME="$config_home" \
+      opencode export "$2" < /dev/null 2>> "$log_file" | jq -c --arg id "$2" '
+      {
+        ok: true,
+        id: $id,
+        messages: [
+          .messages[]
+          | { role: .info.role,
+              text: ([.parts[]? | select(.type == "text") | (.text // "")] | join("\n\n")) }
+          | select(.text | length > 0)
+        ]
+      }'
+    status=${PIPESTATUS[0]}
+    [[ $status -ne 0 ]] && echo '{"ok":false,"error":"Could not load that chat"}'
+    exit "$status"
+    ;;
+  send)
+    shift
+    model="${1:-}"; shift
+    file="${1:-}"; shift
+    session="${1:-}"; shift
+    message="${1:-}"
+    ;;
+  *)
+    echo '{"type":"error","message":"usage: chatdesk-chat send|sessions|history"}'
+    exit 1
+    ;;
+esac
+
+if [[ ! -f "$file" ]]; then
+  echo '{"type":"error","message":"That file is no longer on disk."}'
+  exit 1
+fi
+
+size=$(stat -c %s "$file" 2>/dev/null || echo 0)
+if (( size == 0 )); then
+  contents="(the file is empty)"
+elif (( size > 400000 )); then
+  # Too big to hand over whole; the agent still has read access to it.
+  contents="(the file is $size bytes, too large to include here — read it with the read tool before changing anything)"
+else
+  contents=$(< "$file")
+fi
+
+prompt="File: $file
+
+<current-contents>
+$contents
+</current-contents>
+
+<request>
+$message
+</request>"
+
+write_config "$file"
+write_agent
+
+args=(run --format json --agent writer)
+[[ -n "$model" && "$model" != "default" ]] && args+=(--model "$model")
+if [[ -n "$session" && "$session" != "new" ]]; then
+  args+=(--session "$session")
+else
+  args+=(--title "ChatDesk: ${file##*/}")
+fi
+
+run_opencode "${args[@]}" "$prompt"
