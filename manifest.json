@@ -3,7 +3,7 @@
   "id": "admin.chatdesk",
   "name": "ChatDesk",
   "version": "0.1.0",
-  "author": "admin",
+  "author": "David Grubešić",
   "license": "MIT",
   "description": "Chat with your opencode agent and manage folders side by side.",
   "keywords": ["chat", "agent", "files", "explorer"],
